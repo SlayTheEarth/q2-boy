@@ -174,6 +174,7 @@ static struct {
 static enum Action confirm_action;
 static uint64_t wheel_time, notice_end, next_save;
 static unsigned physical_keys, touch_keys, pressed_this_frame;
+static unsigned pad_raw, pad_blocked, pad_keys, pad_pressed;
 static char notice[95];
 static const char *data_dir = "/mnt/mmc/q2-boy";
 static LibraryPaths data_paths;
@@ -722,6 +723,7 @@ static bool switch_audio2(enum AudioAction action, bool remember) {
 }
 static void yield_player(void) {
     platform_yield_to_player();
+    pad_raw = pad_blocked = pad_keys = pad_pressed = 0;
     physical_keys = pressed_this_frame = touch_keys = 0;
     held_buttons = gameplay_buttons = 0;
     native_yielded = true;
@@ -1129,6 +1131,8 @@ static void set_screen(enum Screen next) {
     title_since = clock_ns();
     last_activity = title_since;
     physical_keys = gameplay_buttons = 0;
+    pad_blocked = pad_raw;
+    pad_keys = pad_pressed = 0;
     menu_focus = wheel_delta = 0;
     pressed_this_frame = 0;
     speed_start = 0;
@@ -2957,7 +2961,65 @@ static int decode_key(Event e) {
     }
     return -1;
 }
+static unsigned pad_game_keys(unsigned buttons) {
+    static const struct { unsigned button, key; } map[] = {
+        {PAD_UP, KEY(UP)}, {PAD_DOWN, KEY(DOWN)}, {PAD_LEFT, KEY(LEFT)}, {PAD_RIGHT, KEY(RIGHT)},
+        {PAD_A, KEY(A)}, {PAD_B, KEY(B)}, {PAD_X, KEY(X)}, {PAD_Y, KEY(Y)},
+        {PAD_LB, KEY(L)}, {PAD_RB, KEY(R)}, {PAD_VIEW, KEY(SELECT)}, {PAD_MENU, KEY(START)}
+    };
+    unsigned result = 0;
+    for (unsigned i = 0; i < sizeof map / sizeof map[0]; ++i)
+        if ((buttons & map[i].button) && supports_action(active_system, map[i].key))
+            result |= map[i].key;
+    return result;
+}
+static void read_pad(unsigned buttons) {
+    unsigned down = buttons & ~pad_raw;
+    pad_raw = buttons;
+    pad_blocked &= buttons;
+    if (down) {
+        last_activity = clock_ns();
+        if (dimmed) {
+            bool was_dimmed = !access(DISPLAY_DIMMED, F_OK);
+            if (!file_write(DISPLAY_REQUEST, "0", 1)) {
+                pad_blocked |= buttons;
+                return;
+            }
+            dimmed = false;
+            if (was_dimmed) {
+                pad_blocked |= buttons;
+                return;
+            }
+        }
+        if (browser_hold_at) touching_flow = false;
+        browser_hold_at = 0;
+        dismiss_browser_actions();
+    }
+    if (screen == GAME) {
+        if (down & PAD_RS) go_back();
+        else {
+            pad_keys = pad_game_keys(buttons & ~pad_blocked);
+            pad_pressed |= pad_game_keys(down);
+        }
+        return;
+    }
+    int horizontal = !!(down & PAD_RIGHT) - !!(down & PAD_LEFT);
+    int vertical = !!(down & PAD_DOWN) - !!(down & PAD_UP);
+    if (down & (PAD_B | PAD_RS)) go_back();
+    else if (screen == BROWSER) {
+        if (down & PAD_A) launch_selected();
+        else if (down & PAD_MENU) set_screen(APP_MENU);
+        else if (down & PAD_X) {
+            set_screen(BROWSER_OPTIONS);
+            menu_focus = library.sort;
+        }
+        else if (vertical && !browser_list()) pick_system(vertical);
+        else if (vertical || horizontal) pick_rom(vertical + horizontal * (browser_list() ? ROWS : 1));
+    } else if (down & PAD_A) activate_menu(menu_focus);
+    else if (vertical || horizontal) step_menu(vertical ? vertical : horizontal);
+}
 static void read_event(Event e) {
+    if (e.kind == 'p') { read_pad(e.x); return; }
     if (display_bridge) {
         int key = decode_key(e);
         if (wake_touch && e.kind == 't') {
@@ -3101,7 +3163,7 @@ static void audio_sample(int16_t l, int16_t r) {
 static void input_poll(void) {}
 static int16_t input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
     if (port || device != RETRO_DEVICE_JOYPAD || index) return 0;
-    unsigned pressed = physical_keys | touch_keys | pressed_this_frame;
+    unsigned pressed = physical_keys | touch_keys | pressed_this_frame | pad_keys | pad_pressed;
     if (id == RETRO_DEVICE_ID_JOYPAD_MASK) return (int16_t)pressed;
     return id < 16 && (pressed & (1u << id)) != 0;
 }
@@ -3129,6 +3191,32 @@ static bool prepare_dirs(void) {
            join_path(favorites_file, data_dir, "favorites.cfg") &&
            library_prepare(&data_paths, data_dir);
 }
+static bool smoke_pad(void) {
+    unsigned direction_and_action = PAD_LEFT | PAD_UP | PAD_A | PAD_LB | PAD_X;
+    unsigned expected = KEY(LEFT) | KEY(UP) | KEY(A);
+    if (active_system == SYSTEM_GBA || active_system == SYSTEM_SNES) expected |= KEY(L);
+    if (active_system == SYSTEM_SNES) expected |= KEY(X);
+    read_event((Event){'p', 0, direction_and_action, 0});
+    if (pad_keys != expected || pad_pressed != expected) return false;
+    pad_pressed = 0;
+    read_event((Event){'p', 0, direction_and_action, 0});
+    if (pad_keys != expected || pad_pressed) return false;
+    read_event((Event){'g', 'd', 116, 0});
+    read_event((Event){'p', 0, 0, 0});
+    if (pad_keys || input_state(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK) != KEY(A))
+        return false;
+    read_event((Event){'g', 'u', 116, 0});
+    read_event((Event){'p', 0, PAD_RS, 0});
+    if (screen != MENU || pad_keys || pad_pressed) return false;
+    read_event((Event){'p', 0, PAD_RS | PAD_B, 0});
+    if (screen != GAME || pad_keys || pad_pressed) return false;
+    read_event((Event){'p', 0, PAD_B | PAD_A, 0});
+    if (pad_keys != KEY(A) || pad_pressed != KEY(A)) return false;
+    read_event((Event){'p', 0, 0, 0});
+    if (pad_keys || pad_pressed != KEY(A)) return false;
+    pad_pressed = 0;
+    return true;
+}
 static int smoke_test(const char *path) {
     if (!load_rom(path)) return 1;
     smoke_audio_frames = 0;
@@ -3145,6 +3233,7 @@ static int smoke_test(const char *path) {
     close_rom();
     if (!load_rom(path) || !state_io(LOAD, 0) || !state_io(LOAD, 1)) { close_rom(); return 5; }
     core->run();
+    if (!smoke_pad()) { close_rom(); return 70; }
     read_event((Event){'g', 'd', 103, 0});
     read_event((Event){'g', 'd', 163, 0});
     read_event((Event){'g', 'd', 116, 0});
@@ -3503,7 +3592,7 @@ static int smoke_test(const char *path) {
     for (int frame = 0; frame < 8; ++frame) core->run();
     if (!smoke_audio_frames) { close_rom(); return 33; }
     close_rom();
-    puts("PASS: ROM, save slots, controls and overlay toggle, library toolbar, pause and resume, speed selection, video budget, audio mute and resume");
+    puts("PASS: ROM, save slots, controls and gamepad, overlay toggle, library toolbar, pause and resume, speed selection, video budget, audio mute and resume");
     return 0;
 }
 static void write_fatal(int sig) {
@@ -3550,7 +3639,7 @@ static void log_launch(void) {
     sigaction(SIGSEGV, &action, NULL);
     sigaction(SIGABRT, &action, NULL);
     sigaction(SIGFPE, &action, NULL);
-    fprintf(stderr, "\nq2-boy 0.4.3, engine=%s\n",
+    fprintf(stderr, "\nq2-boy 0.4.4, engine=%s\n",
             use_dynarec ? "dynamic recompiler (opt-in)" : "interpreter");
     FILE *memory = fopen("/proc/meminfo", "r");
     if (memory) {
@@ -3670,7 +3759,7 @@ int main(int argc, char **argv) {
                 unsigned elapsed = (clock_ns() - started) / 1000;
                 if (elapsed > longest_run_us) longest_run_us = elapsed;
             }
-            pressed_this_frame = 0;
+            pressed_this_frame = pad_pressed = 0;
         } else if (!advance) next_frame = 0;
         if (running && now >= next_save) {
             cartridge_saves(true);

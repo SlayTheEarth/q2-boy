@@ -51,6 +51,19 @@ Legacy save files are copied to the system folders with their original
 filenames. Existing destination files take priority. If any old files
 remain, Pocket Boy can still read them from the flat folders.
 
+### Bluetooth controllers
+
+Use Q2 Pod 1.9.6 or later and [Devices](https://github.com/DiamondBond/q2-devices).
+The Q2 Pod App Store installs Devices as a dependency. For a manual
+install, install Devices separately. Pair a supported Bluetooth Classic
+controller in **System settings → Bluetooth**.
+
+In games, the D-pad or left stick moves, and the face buttons and shoulders
+match the equivalent buttons on the emulated system. View is Select, Menu is
+Start, and pressing the right stick opens the pause menu. In the library,
+A launches, B goes back, Menu opens the app menu, and X opens Sort. In menus,
+use directions to move, A to confirm, and B to go back.
+
 ## Get Games and manage ROMs
 
 On a Q2 connected to Wi-Fi, open the ROM library's **… → Get Games**.

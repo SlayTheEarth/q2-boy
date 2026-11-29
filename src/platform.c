@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "platform.h"
 #include <alsa/asoundlib.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
@@ -14,12 +15,15 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 #define INPUT_SOCKET "/tmp/q2-boy.input.sock"
+#define PAD_SOCKET "/tmp/q2-devices.pad"
 static int fb = -1, keys = -1, sock = -1, back, stride, original_y;
+static int pad_sock = -1;
 static int stop_pipe[2] = {-1, -1};
 static volatile sig_atomic_t signal_writer = -1;
 static struct fb_var_screeninfo video;
@@ -37,6 +41,61 @@ static int diagnostics;
 static PlatformStats stats;
 volatile sig_atomic_t quitting;
 int raw_buttons;
+
+static void open_pad(void) {
+    struct sockaddr_un address = { .sun_family = AF_UNIX, .sun_path = PAD_SOCKET };
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return;
+    if (bind(fd, (struct sockaddr *)&address, sizeof address)) {
+        struct stat stale, current;
+        /* An interrupted game can leave a socket behind. Keep any live owner. */
+        if (errno != EADDRINUSE || lstat(PAD_SOCKET, &stale) || !S_ISSOCK(stale.st_mode) ||
+            !connect(fd, (struct sockaddr *)&address, sizeof address) || errno != ECONNREFUSED ||
+            lstat(PAD_SOCKET, &current) || stale.st_dev != current.st_dev ||
+            stale.st_ino != current.st_ino || unlink(PAD_SOCKET) ||
+            bind(fd, (struct sockaddr *)&address, sizeof address)) {
+            close(fd);
+            return;
+        }
+    }
+    pad_sock = fd;
+}
+
+static void close_pad(void) {
+    if (pad_sock < 0) return;
+    unlink(PAD_SOCKET);
+    close(pad_sock);
+    pad_sock = -1;
+}
+
+static int parse_pad(const char *report, int *buttons) {
+    if (report[0] != 'p') return 0;
+    static const int minimum[] = {0, -32768, -32768, -32768, -32768, 0, 0};
+    static const int maximum[] = {0x7fff, 32767, 32767, 32767, 32767, 1023, 1023};
+    long fields[7];
+    const char *at = report + 1;
+    for (unsigned i = 0; i < 7; ++i) {
+        if (*at != ' ') return 0;
+        while (*at == ' ') ++at;
+        if (i == 0 ? !isxdigit((unsigned char)*at) :
+            !isdigit((unsigned char)*at) && *at != '-') return 0;
+        char *end;
+        errno = 0;
+        fields[i] = strtol(at, &end, i == 0 ? 16 : 10);
+        if (end == at || errno == ERANGE || fields[i] < minimum[i] || fields[i] > maximum[i])
+            return 0;
+        at = end;
+    }
+    if (at[0] != '\n' || at[1]) return 0;
+    int mask = fields[0];
+    const int dead_zone = 12000;
+    if (fields[1] <= -dead_zone) mask |= PAD_LEFT;
+    if (fields[1] >= dead_zone) mask |= PAD_RIGHT;
+    if (fields[2] <= -dead_zone) mask |= PAD_UP;
+    if (fields[2] >= dead_zone) mask |= PAD_DOWN;
+    *buttons = mask;
+    return 1;
+}
 
 uint64_t clock_ns(void) {
     struct timespec now;
@@ -136,6 +195,7 @@ int platform_open(const char *device, const char *volume, int music, int firmwar
     if (!music) open_audio(device, volume);
     firmware_buttons = firmware_keys;
     if (!firmware_buttons) grab_buttons();
+    open_pad();
     fprintf(stderr, "ALSA=%s GPIO=%s\n", pcm ? "open" : "unavailable",
             raw_buttons ? "grabbed" : "using firmware fallback");
     return 1;
@@ -152,7 +212,16 @@ int platform_event(Event *e) {
     }
     char buffer[80];
     ssize_t n = sock < 0 ? -1 : recv(sock, buffer, sizeof buffer - 1, MSG_DONTWAIT);
-    if (n < 1) return 0;
+    if (n < 1) {
+        n = pad_sock < 0 ? -1 : recv(pad_sock, buffer, sizeof buffer - 1, MSG_DONTWAIT | MSG_TRUNC);
+        if (n < 1) return 0;
+        *e = (Event){0};
+        if (n < (ssize_t)sizeof buffer && !memchr(buffer, 0, n)) {
+            buffer[n] = 0;
+            if (parse_pad(buffer, &e->x)) e->kind = 'p';
+        }
+        return 1;
+    }
     buffer[n] = 0;
     *e = (Event){0};
     if (buffer[0] == 'w' && sscanf(buffer + 1, "%d", &e->x) == 1) e->kind = 'w';
@@ -163,7 +232,9 @@ int platform_event(Event *e) {
 }
 void platform_wait(uint64_t deadline) {
     if (quitting) return;
-    struct pollfd input[] = {{keys, POLLIN, 0}, {sock, POLLIN, 0}, {stop_pipe[0], POLLIN, 0}};
+    struct pollfd input[] = {
+        {keys, POLLIN, 0}, {sock, POLLIN, 0}, {pad_sock, POLLIN, 0}, {stop_pipe[0], POLLIN, 0}
+    };
     struct timespec timeout, *limit = NULL;
     if (deadline != UINT64_MAX) {
         uint64_t now = clock_ns();
@@ -266,6 +337,7 @@ static void stop_display(void) {
     pthread_join(display_thread, NULL);
 }
 void platform_yield_to_player(void) {
+    close_pad();
     if (display_started) {
         pthread_mutex_lock(&display_lock);
         queued = -1;
@@ -279,6 +351,7 @@ void platform_yield_to_player(void) {
 void platform_resume_from_player(void) {
     if (fb >= 0 && !ioctl(fb, FBIOGET_VSCREENINFO, &video)) back = video.yoffset ? 0 : WIDTH;
     if (keys < 0 && !firmware_buttons) grab_buttons();
+    if (pad_sock < 0) open_pad();
 }
 void platform_audio_release(void) {
     audio_head = audio_count = 0;
@@ -385,6 +458,7 @@ PlatformStats platform_take_stats(void) {
     return result;
 }
 void platform_close(void) {
+    close_pad();
     stop_display();
     if (keys >= 0) close(keys);
     platform_audio_release();

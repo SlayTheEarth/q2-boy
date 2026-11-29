@@ -4,6 +4,13 @@
 #define WIDTH 375
 #define HEIGHT 320
 typedef struct { char kind, action; int x, y; } Event;
+/* Devices button bits. Stick movement shares the four direction bits. */
+enum {
+    PAD_A = 0x1, PAD_B = 0x2, PAD_X = 0x4, PAD_Y = 0x8,
+    PAD_LB = 0x10, PAD_RB = 0x20, PAD_VIEW = 0x40, PAD_MENU = 0x80,
+    PAD_RS = 0x400, PAD_UP = 0x800, PAD_DOWN = 0x1000,
+    PAD_LEFT = 0x2000, PAD_RIGHT = 0x4000
+};
 #include <signal.h>
 extern volatile sig_atomic_t quitting;
 extern int raw_buttons;
