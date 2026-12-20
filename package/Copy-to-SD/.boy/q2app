@@ -5,3 +5,4 @@ gameview=1
 row=games
 root=1
 needs=devices
+relocatable=1

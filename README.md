@@ -39,17 +39,17 @@ Library, then re-enter Games and launch Pocket Boy again to enable game audio.
 The ZIP's `Source` folder is for rebuilding the app. Only `.boy` goes on
 the SD card when installing the app.
 
-When upgrading, first move the old hidden launcher folder off the card.
-On first launch q2-boy moves the previous data folder into `q2-boy` if
-that folder does not exist. If both data folders exist, copy any ROMs,
-saves, and settings you want to keep into the new folder.
+App Store users can select **Update**. Pocket Boy supports Q2-Pod's app
+relocation feature. When manually updating, replace the launcher files
+in the current app directory (`.boy` or `.q2/apps/boy`). Keep the
+`q2-boy` data folder intact. Backing it up before an upgrade is recommended.
+If the older `GBA` directory is the only data folder, it is used in place.
 
 Pocket Boy moves legacy files from the flat `ROMs` folder into their
 system folders when it starts. Matching cover art follows the ROM.
 Shared covers are copied to each system and the original is kept.
-Legacy save files are copied to the system folders with their original
-filenames. Existing destination files take priority. If any old files
-remain, Pocket Boy can still read them from the flat folders.
+Existing system-specific saves take priority. Legacy flat-folder saves
+are read in place when a system-specific save is missing.
 
 ### Bluetooth controllers
 
@@ -67,8 +67,10 @@ use directions to move, A to confirm, and B to go back.
 ## Get Games and manage ROMs
 
 On a Q2 connected to Wi-Fi, open the ROM library's **… → Get Games**.
-Use **Search** and the on-screen keyboard to find a title or creator across
-catalog pages. Open **Filters** to choose the console (GB, GBC or GBA), price,
+Use **Search** and the built-in multi-tap keyboard to find a title or creator
+across catalog pages. Tap a letter group repeatedly to cycle characters.
+Pause briefly or tap a different group to advance. Use **ABC/abc**, **123**
+and **sym** for capitals, digits and punctuation, and **Search** to submit. Open **Filters** to choose the console (GB, GBC or GBA), price,
 genre and sorting, then select **Apply**.
 
 Get Games lists projects with verifiable ROM uploads for the chosen console.
@@ -121,15 +123,36 @@ The sort also applies across Favorites. Last played tracks successful launches
 and lists unplayed games alphabetically at the end. The same menu offers
 **Consoles: List view** and **Refresh ROMs and covers**. Recently Played and
 Favorites always use Cover Flow. Pocket Boy remembers favorites, sort, and
-view on the SD card.
+view on the SD card. **Search local ROMs** in Sort uses the same keyboard
+to search all installed systems. **Online covers** is off by default.
+When enabled, missing artwork is requested from libretro-thumbnails on
+GitHub using the matching ROM title and system. Existing artwork is kept.
 
 ## Pocket Boy menu
 
 Open **⋯ → Menu** in the library to set the default launch behavior,
 change the picture mode and filter, or copy a control layout between systems.
-**Launch: Start normally** is the default. **Launch: Resume latest save state**
-loads the newest compatible manual state from any of the game's ten slots,
-or starts normally when there is no compatible state.
+**Launch: Start normally** is the default. **Launch: Resume latest manual**
+loads the newest compatible manual state. **Launch: Resume auto save**
+loads the separate automatic snapshot made on a clean exit or game switch.
+Choose **Load auto** in **Save states** to restore it manually. Forced
+shutdowns can skip the automatic snapshot.
+
+The emulator menu shows active playtime and offers **Per-game** to
+override picture, filter, speed and control settings for that game.
+Disabling that option restores the existing defaults.
+
+### Save states and recovery
+
+All ten manual slots retain their existing paths and core formats.
+Previews appear on new saves and after loading older saves and rendering
+a frame. **Undo load** restores the in-memory state from before the last
+load until the game is switched, exited or loaded again. Additional data
+lives under `q2-boy/Progress/<system>/<ROM filename>/`. Before replacing an
+existing save, Pocket Boy keeps the original and previous versions there.
+Backups remain when active saves are explicitly deleted. Keep an external
+backup of important saves, since an SD card failure can affect every copy.
+
 
 On firmware with card-game Now Playing support, choose **Force close**
 to toggle between holding **Return + Centre** for 1.2 seconds and **Off**.
@@ -201,5 +224,8 @@ under GPL-2.0-or-later, with the combined gpSP build distributed under GPL
 version 2. The separately loaded Gambatte and FCEUmm cores are GPL-2.0-only.
 The separately loaded Snes9x 2005 core is distributed for non-commercial use
 under its own license. See the core notices in the Source folder.
+The app runs as root through its manifest for framebuffer, input and audio
+access on supported Q2-Pod firmware. It reads ROMs and writes app data on
+the SD card. Get Games and optional online covers use the network.
 The optional Q2-Pod changes are GPL-3.0-only. The font has its
 own [license and attribution](src/FONT-LICENSE).

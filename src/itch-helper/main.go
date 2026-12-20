@@ -36,7 +36,7 @@ import (
 const maxROM = 32 << 20
 const maxArchive = 48 << 20
 const maxPage = 2 << 20
-const agent = "PocketBoy/0.4.1 (https://github.com/SlayTheEarth/q2-boy)"
+const agent = "PocketBoy/0.5.0 (https://github.com/SlayTheEarth/q2-boy)"
 
 var (
 	errVisit   = errors.New("Open the itch.io page for this download")
@@ -592,6 +592,9 @@ func saveCover(c *http.Client, address, dir, stem string) bool {
 }
 
 func run(args []string, output io.Writer) error {
+	if len(args) == 3 && args[0] == "boxart" {
+		return downloadArt(args[1], args[2])
+	}
 	c := newClient()
 	if len(args) == 7 && args[0] == "list" {
 		n, _ := strconv.Atoi(args[5])

@@ -2,6 +2,7 @@
 #include "platform.h"
 #include "library_paths.h"
 #include "itch.h"
+#include "t9.h"
 #include "libretro.h"
 #include <dlfcn.h>
 #include "font.h"
@@ -41,7 +42,7 @@
 enum Screen {
     BROWSER, GAME, MENU, STATES, SETTINGS, EDIT, CONFIRM, AUDIO, PHYSICAL, TOUCH, ASSIGN,
     BROWSER_OPTIONS, APP_MENU, COPY_TARGET, COPY_SOURCE, GET_GAMES, ITCH_FILTERS, ITCH_SEARCH, ITCH_GAME, ITCH_QR,
-    ROM_ACTIONS, DELETE_ROM, CONFIRM_DELETE
+    ROM_ACTIONS, DELETE_ROM, CONFIRM_DELETE, LOCAL_RESULTS
 };
 enum Scale { FIT, CROP, STRETCH, INTEGER_SCALE, SCALE_COUNT };
 enum VideoFilter { NEAREST, SHARP_BILINEAR };
@@ -154,7 +155,13 @@ static Button buttons[CONTROLS];
 typedef struct { Button overlays[CONTROLS]; unsigned physical[PHYSICAL_COUNT]; } ControlProfile;
 static ControlProfile inherited_controls, control_profiles[SYSTEM_COUNT];
 static enum CartridgeSystem copy_target;
-static bool resume_latest;
+static int resume_latest;
+static bool game_profile;
+static ControlProfile custom_profile;
+static enum Scale global_scale;
+static int global_rate;
+static enum VideoFilter global_filter;
+static bool extra(char *,const char *);
 static enum Screen screen = BROWSER, confirm_from;
 static enum Scale scaling;
 static enum VideoFilter video_filter = SHARP_BILINEAR;
@@ -218,7 +225,7 @@ enum ItchAction { ITCH_LIST, ITCH_INFO, ITCH_DOWNLOAD, ITCH_LINK };
 static ItchJob itch_job;
 static enum ItchAction itch_action;
 static ItchGame itch_games[ITCH_LIMIT];
-enum { ITCH_PAGE_LIMIT = 100, ITCH_QUERY_SIZE = 49, ITCH_KEY_COUNT = 36 };
+enum { ITCH_PAGE_LIMIT = 100, ITCH_QUERY_SIZE = 49 };
 typedef struct { int console, price, genre, order; } ItchFilters;
 static ItchFilters itch_options = {.console = SYSTEM_GBA}, itch_draft;
 static int itch_default_console = SYSTEM_GBA;
@@ -234,7 +241,7 @@ static const char *const itch_genre_labels[] = {
 };
 static const char *const itch_orders[] = {"popular", "newest", "top-rated"};
 static const char *const itch_order_labels[] = {"Popular", "Newest", "Top Rated"};
-static const char itch_keys[] = "1234567890qwertyuiopasdfghjklzxcvbnm";
+static T9State search_keys;
 static char itch_query[ITCH_QUERY_SIZE], itch_query_draft[ITCH_QUERY_SIZE];
 static bool itch_more, itch_search_interrupted;
 static char itch_game_price[27], itch_suggested[22], itch_message[95];
@@ -345,6 +352,13 @@ static void release_core(void) {
     if (core) { core->deinit(); core = NULL; }
 }
 static void locate_app(const char *argv0) {
+    const char *dir = getenv("Q2_APP_DIR");
+    if (dir && dir[0] == '/' && strlen(dir) < sizeof app_dir) {
+        strcpy(app_dir, dir);
+        size_t len = strlen(app_dir);
+        while (len > 1 && app_dir[len - 1] == '/') app_dir[--len] = 0;
+        return;
+    }
     ssize_t n = readlink("/proc/self/exe", app_dir, sizeof app_dir - 1);
     if (n > 0) app_dir[n] = 0;
     else snprintf(app_dir, sizeof app_dir, "%s", argv0);
@@ -891,7 +905,14 @@ static bool write_config(const char *path, const ControlProfile *profile) {
     return file_write(path, buffer, used);
 }
 static void store_config(void) {
+    int scale=scaling, rate=fast_rate, filter=video_filter;
+    if (game_profile) {
+        char p[PATH_CAP];
+        if (!extra(p,"game.cfg") || !write_config(p,&custom_profile)) status("Cannot save profile");
+        scaling=global_scale; fast_rate=global_rate; video_filter=global_filter;
+    }
     if (!write_config(config_file, &inherited_controls)) status("Could not save app settings");
+    scaling=scale; fast_rate=rate; video_filter=filter;
 }
 static bool controls_path(char path[PATH_CAP], enum CartridgeSystem system) {
     char name[32];
@@ -909,10 +930,10 @@ static void activate_controls(enum CartridgeSystem system) {
     memcpy(physical_map, control_profiles[system].physical, sizeof physical_map);
 }
 static void store_controls(void) {
-    ControlProfile *profile = &control_profiles[active_system];
+    ControlProfile *profile = game_profile ? &custom_profile : &control_profiles[active_system];
     memcpy(profile->overlays, buttons, sizeof buttons);
     memcpy(profile->physical, physical_map, sizeof physical_map);
-    (void)write_controls(active_system, profile);
+    if (game_profile) store_config(); else (void)write_controls(active_system, profile);
 }
 static bool read_overlay(FILE *f, int version, int row, ControlProfile *profile) {
     char line[80];
@@ -966,7 +987,7 @@ static void read_config(const char *path, ControlProfile *profile, bool app_sett
         if (saved_scale >= FIT && saved_scale < SCALE_COUNT) scaling = saved_scale;
         video_filter = saved_filter == NEAREST ? NEAREST : SHARP_BILINEAR;
         if (rate == 2 || rate == 3 || rate == 5) fast_rate = rate == 5 ? 3 : rate;
-        resume_latest = resume == 1;
+        resume_latest = clamp(resume,0,2);
         quit_off = saved_quit_off == 1;
     }
     int rows = version < 3 ? (int)(sizeof previous_overlays / sizeof previous_overlays[0]) :
@@ -1011,7 +1032,7 @@ static void copy_controls(enum CartridgeSystem source, enum CartridgeSystem targ
     }
     if (!write_controls(target, &next)) return;
     control_profiles[target] = next;
-    if (target == active_system) activate_controls(target);
+    if (target == active_system && !game_profile) activate_controls(target);
     status("Shared controls copied");
 }
 static bool save_path(char path[PATH_CAP], const char *suffix, bool writing) {
@@ -1037,13 +1058,16 @@ static bool state_info(int number, time_t *when) {
     if (when) *when = st.st_mtime;
     return true;
 }
-typedef struct { void *bytes; size_t size; } SavedMemory;
+#include "progress.inc"
+typedef struct { void *bytes; size_t size; bool blocked; } SavedMemory;
 static SavedMemory saved_ram, saved_rtc;
+static bool write_failure;
 static void battery_io(unsigned kind, const char *suffix, bool save, SavedMemory *saved) {
     char path[PATH_CAP];
     size_t size = core->get_memory_size(kind);
     void *data = core->get_memory_data(kind);
     if (!size || !data || !save_path(path, suffix, save)) return;
+    if (save && saved->blocked) return;
     if (saved->size != size) {
         free(saved->bytes);
         saved->bytes = malloc(size);
@@ -1051,10 +1075,19 @@ static void battery_io(unsigned kind, const char *suffix, bool save, SavedMemory
     }
     if (save) {
         if (saved->size == size && !memcmp(saved->bytes, data, size)) return;
-        if (!file_write(path, data, size)) { status("Could not write in-game save"); return; }
+        if (!protected_write(path,suffix,data,size)) {
+            write_failure=true;
+            status("Save failed. Check SD card space.");
+            return;
+        }
     } else {
-        FILE *file = fopen(path, "rb");
-        if (file) { (void)fread(data, 1, size, file); fclose(file); }
+        struct stat64 st;
+        if (!lstat64(path,&st)) {
+            saved->blocked=!S_ISREG(st.st_mode) || st.st_size!=size ||
+                !saved->bytes || !exact_read(path,saved->bytes,size);
+            if (!saved->blocked) memcpy(data,saved->bytes,size);
+        } else saved->blocked=errno!=ENOENT;
+        if (saved->blocked) status("Save unreadable. Writes blocked.");
     }
     if (saved->bytes) {
         memcpy(saved->bytes, data, size);
@@ -1062,6 +1095,7 @@ static void battery_io(unsigned kind, const char *suffix, bool save, SavedMemory
     }
 }
 static void cartridge_saves(bool save) {
+    write_failure=false;
     battery_io(RETRO_MEMORY_SAVE_RAM, ".srm", save, &saved_ram);
     if (core == &shared_cores[GAMBATTE].api || core == &shared_cores[SNES9X2005].api)
         battery_io(RETRO_MEMORY_RTC, ".rtc", save, &saved_rtc);
@@ -1074,7 +1108,10 @@ static bool state_io(enum Action action, int number) {
     if (!data) return false;
     bool ok = false;
     if (action == SAVE) {
-        ok = core->serialize(data, length) && file_write(path, data, length);
+        char key[24];
+        snprintf(key,sizeof key,".state%02d",number+1);
+        ok = core->serialize(data, length) && protected_write(path,key,data,length);
+        if (ok) {pending_preview=-1;preview(number,true);}
         if (ok && save_path(path, ".latest-state", true)) {
             unsigned char last_saved = number;
             if (!file_write(path, &last_saved, sizeof last_saved))
@@ -1085,7 +1122,10 @@ static bool state_io(enum Action action, int number) {
         if (f) {
             ok = fread(data, 1, length, f) == length && fgetc(f) == EOF && !ferror(f);
             fclose(f);
-            if (ok) ok = core->unserialize(data, length);
+            if (ok) {
+                ok=load_with_undo(data,length);
+                if(ok) pending_preview=number;
+            }
         }
     }
     free(data);
@@ -1120,6 +1160,8 @@ static int latest_state(void) {
 }
 static void set_screen(enum Screen next) {
     if (!smoke && running && (screen == GAME || next == GAME)) platform_audio_reset();
+    if (screen!=next) tick_ns=0;
+    if (next == ITCH_SEARCH && screen != ITCH_SEARCH) t9_reset(&search_keys);
     screen = next;
     game_edge.direction = 0;
     touching_flow = false;
@@ -1492,12 +1534,24 @@ static void delete_selected(void) {
     enum RomRemoval result = library_remove_rom(&data_paths, delete_rom.name, delete_rom.legacy,
                                                 delete_saves, SLOTS);
     if (result == ROM_REMOVE_FAILED) { status("Could not delete the ROM"); return; }
+    if (delete_saves) {
+        char root[PATH_CAP],sys[PATH_CAP],dir[PATH_CAP],p[PATH_CAP];
+        if (join_path(root,data_dir,"Progress") && join_path(sys,root,system_short[delete_rom.system]) &&
+            join_path(dir,sys,delete_rom.name)) {
+            if(join_path(p,dir,"resume.bin") && unlink(p) && errno!=ENOENT) result=ROM_REMOVE_INCOMPLETE;
+            for(int i=1;i<=SLOTS;++i) {
+                char leaf[24];
+                snprintf(leaf,sizeof leaf,"slot%02d.rgb",i);
+                if(join_path(p,dir,leaf)) unlink(p);
+            }
+        }
+    }
     /* Reload the library from disk. Retained save data is still found by filename. */
     cover_cache_clear();
     scan_roms();
     set_screen(BROWSER);
     status(result == ROM_REMOVE_INCOMPLETE ? "ROM deleted. Some related files were kept"
-                                          : delete_saves ? "ROM and save data deleted" : "ROM deleted. Saves kept");
+                                          : delete_saves ? "Deleted. Backups kept." : "ROM deleted. Saves kept");
 }
 
 static bool itch_installed(const ItchGame *game) {
@@ -1635,8 +1689,20 @@ static void remember_launch(void) {
     store_library();
 }
 
-static void close_rom(void);
 static void finish_rom(bool save);
+static bool flush_progress(void) {
+    if (!running || (!played_frame && !smoke)) return true;
+    cartridge_saves(true);
+    if (write_failure) return false;
+    record_time();
+    return auto_save();
+}
+static void exit_from_menu(void) {
+    if (!flush_progress()) return;
+    finish_rom(false);
+    quitting=1;
+}
+static void close_rom(void);
 static bool load_rom(const char *path) {
     const char *name = strrchr(path, '/');
     name = name ? name + 1 : path;
@@ -1675,7 +1741,10 @@ static bool load_rom(const char *path) {
         info.data = rom_data;
         info.size = file.st_size;
     }
-    if (running) close_rom();
+    if (running) {
+        if (!flush_progress()) {free(rom_data); return false;}
+        finish_rom(false);
+    }
     initialize_core(selected);
     fprintf(stderr, "Opening %s (%ld bytes), core=%s\n", name, (long)file.st_size, label);
     launch_stage = 1;
@@ -1704,8 +1773,14 @@ static bool load_rom(const char *path) {
     strcpy(game_base, base);
     strcpy(legacy_game_base, legacy_base);
     strcpy(active_rom, path);
+    start_session(name);
     cartridge_saves(false);
     running = 1;
+    if (!session_dir[0] || saved_ram.blocked || saved_rtc.blocked) {
+        finish_rom(false);
+        status("Check save size and SD card access.");
+        return false;
+    }
     game_controls_hidden = false;
     slot = 0;
     fast = 0;
@@ -1716,6 +1791,7 @@ static bool load_rom(const char *path) {
     fprintf(stderr, "ROM loaded: %s (%.3f fps)\n", name, fps);
     return true;
 }
+#include "discovery.inc"
 static void launch_selected(void) {
     char path[PATH_CAP];
     if (!shelf_has_games(shelf)) return;
@@ -1737,7 +1813,13 @@ static void launch_selected(void) {
         strcpy(previous, active_rom);
     }
     bool loaded = load_rom(path);
-    if (loaded && resume_latest) {
+    if (loaded && resume_latest==2 && auto_exists()) {
+        if (!auto_load()) {
+            finish_rom(false);
+            loaded=load_rom(path);
+            if (loaded) status("Auto save unreadable. Started normally.");
+        }
+    } else if (loaded && resume_latest==1) {
         int newest = latest_state();
         if (newest >= 0) {
             if (state_io(LOAD, newest)) slot = newest;
@@ -1766,7 +1848,13 @@ static void launch_selected(void) {
 static void finish_rom(bool save) {
     if (running) {
         launch_stage = 5;
-        if (save) cartridge_saves(true);
+        if (save) (void)flush_progress();
+        if (game_profile) {
+            scaling=global_scale; video_filter=global_filter; fast_rate=global_rate;
+            game_profile=false;
+        }
+        free(undo_bytes); undo_bytes=NULL;
+        session_dir[0]=0;
         core->unload_game();
     }
     free(saved_ram.bytes);
@@ -1782,7 +1870,7 @@ static void finish_rom(bool save) {
 }
 static void close_rom(void) { finish_rom(true); }
 typedef struct { int x, y, w, h; bool enabled; char label[96]; } MenuItem;
-enum { MENU_ITEM_LIMIT = ITCH_KEY_COUNT + 5 };
+enum { MENU_ITEM_LIMIT = 41 };
 static const char *const picture_modes[SCALE_COUNT] = {
     "Original aspect", "Crop to fill", "Stretch to fill", "Integer Scale"
 };
@@ -1800,7 +1888,7 @@ static int menu_items(MenuItem *items) {
 } while (0)
     switch (screen) {
     case APP_MENU:
-        ITEM(15, 52, 345, 40, resume_latest ? "Launch: Resume latest save state" : "Launch: Start normally", true);
+        ITEM(15, 52, 345, 40, resume_latest==2 ? "Launch: Resume auto save" : resume_latest ? "Launch: Resume latest manual" : "Launch: Start normally", true);
         snprintf(label, sizeof label, "Picture: %s", picture_modes[scaling]);
         ITEM(15, 95, 345, 40, label, true);
         ITEM(15, 138, 345, 40, filter_label(), true);
@@ -1835,17 +1923,25 @@ static int menu_items(MenuItem *items) {
         ITEM(138, 264, 108, 43, "Apply", true);
         ITEM(250, 264, 110, 43, "Back", true);
         break;
-    case ITCH_SEARCH:
-        for (int i = 0; i < ITCH_KEY_COUNT; ++i) {
-            char key[] = {itch_keys[i], 0};
-            ITEM(14 + i % 10 * 35, 86 + i / 10 * 41, 32, 36, key, true);
+    case ITCH_SEARCH: {
+        int columns = search_keys.page == T9_SYMBOLS ? 5 : 4;
+        int top_count = columns * 3;
+        for (int i = 0; i < t9_count(&search_keys); ++i) {
+            T9Key key = t9_key(&search_keys,i);
+            if (i < top_count) {
+                int x = 7 + (i % columns) * 361 / columns;
+                int end = 7 + (i % columns + 1) * 361 / columns;
+                ITEM(x, 64 + (i / columns) * 62, end - x - 4, 58, key.label, true);
+            } else {
+                int pos = i - top_count;
+                static const int left[] = {55,128,201}, widths[] = {69,69,119};
+                ITEM(left[pos], 250, widths[pos], 58, key.label, true);
+            }
         }
-        ITEM(224, 209, 67, 36, "Space", true);
-        ITEM(294, 209, 67, 36, "Erase", true);
-        ITEM(15, 264, 109, 43, "Clear", true);
-        ITEM(128, 264, 113, 43, "Search", true);
-        ITEM(245, 264, 115, 43, "Back", true);
+        ITEM(228, 3, 62, 26, "Clear", true);
+        ITEM(294, 3, 69, 26, "Back", true);
         break;
+    }
     case ITCH_GAME:
         ITEM(15, 137, 345, 39, "Download ROM", itch_free && !itch_job.pid);
         ITEM(15, 183, 345, 39, itch_free && *itch_suggested ? "View / support on itch.io" : "View on itch.io", !itch_job.pid);
@@ -1882,11 +1978,26 @@ static int menu_items(MenuItem *items) {
         }
         ITEM(35, 138, 305, 39, library.list ? "Consoles: Cover Flow" : "Consoles: List view", true);
         ITEM(35, 181, 305, 39, "Refresh ROMs and covers", true);
+        ITEM(35,224,305,39,"Search local ROMs",true);
+        ITEM(35,267,305,39,auto_art ? "Online covers: On" : "Online covers: Off",true);
+        break;
+    case LOCAL_RESULTS:
+        for(int row=0;row<ROWS;row++){
+            int i=local_offset+row;
+            if(i<match_count) {
+                const Rom *rom=&roms[matches[i]];
+                snprintf(label,sizeof label,"%s  %.84s",system_short[rom->system],rom->name);
+            }
+            ITEM(15,55+row*41,345,38,i<match_count ? label : "",i<match_count);
+        }
+        ITEM(15,265,113,40,"Previous",local_offset>0);
+        ITEM(131,265,110,40,"Next",local_offset+ROWS<match_count);
+        ITEM(245,265,115,40,"Back",true);
         break;
     case MENU:
         ITEM(15, 50, 170, 41, "Resume", true);
         ITEM(190, 50, 170, 41, "Q2 Now Playing", native_supported && !pending_action);
-        ITEM(15, 94, 345, 41, "Save states", true);
+        ITEM(15, 94, 170, 41, "Save states", true);
         ITEM(15, 138, 170, 41, fast ? "Fast-forward: On" : "Fast-forward: Off", true);
         snprintf(label, sizeof label, "Speed: %dx", fast_rate);
         ITEM(190, 138, 170, 41, label, true);
@@ -1894,13 +2005,16 @@ static int menu_items(MenuItem *items) {
         ITEM(190, 182, 170, 41, "Audio", true);
         ITEM(15, 226, 170, 41, "ROM library", true);
         ITEM(190, 226, 170, 41, "Exit to Q2-Pod", true);
+        ITEM(190,94,170,41,game_profile ? "Per-game: On" : "Per-game: Off",true);
         break;
     case STATES:
         ITEM(15, 101, 168, 53, "Previous slot", true);
         ITEM(192, 101, 168, 53, "Next slot", true);
         ITEM(15, 163, 168, 57, "Save state", true);
         ITEM(192, 163, 168, 57, "Load state", state_info(slot, NULL));
-        ITEM(15, 235, 345, 51, "Back", true);
+        ITEM(15, 230, 100, 48, "Back", true);
+        ITEM(120,230,115,48,"Undo load",undo_bytes!=NULL);
+        ITEM(240,230,120,48,"Load auto",auto_exists());
         break;
     case SETTINGS:
         snprintf(label, sizeof label, "Picture: %s", picture_modes[scaling]);
@@ -2216,12 +2330,21 @@ static void draw_ui(void) {
     case ITCH_FILTERS:
         header("Filters", "Tap an option to cycle through choices");
         break;
-    case ITCH_SEARCH:
-        header("Search games", "Title or creator");
-        rect(15, 51, 345, 31, RGB(0x16282b));
-        text_at(23, 58, *itch_query_draft ? itch_query_draft : "Enter a title or creator",
-                *itch_query_draft ? WHITE : GRAY, WIDTH - 22);
+    case ITCH_SEARCH: {
+        rect(0,0,WIDTH,HEIGHT,DARK);
+        text_at(15,8,local_search ? "Search ROMs" : "Search games",ACCENT,220);
+        rect(8,33,359,26,RGB(0x16282b));
+        const char *visible = itch_query_draft;
+        while (*visible && text_width(visible,advance) > 335) ++visible;
+        text_at(16,38,*visible ? visible : (local_search ? "Enter a title" : "Title or creator"),
+                *visible ? WHITE : GRAY,356);
+        int end = 16 + text_width(visible,advance);
+        if (search_keys.until && *visible) {
+            char tail[2] = {visible[strlen(visible)-1],0};
+            rect(end-text_width(tail,advance),55,text_width(tail,advance),2,ACCENT);
+        } else if (*visible) rect(end+1,39,2,16,ACCENT);
         break;
+    }
     case ITCH_GAME: {
         const ItchGame *game = &itch_games[itch_selected];
         header(game->title, game->creator);
@@ -2254,7 +2377,7 @@ static void draw_ui(void) {
         break;
     case DELETE_ROM: case CONFIRM_DELETE:
         header(screen == DELETE_ROM ? "Delete ROM?" : "Confirm deletion", delete_rom.name);
-        text_at(17, 69, delete_saves ? "This also removes save RAM, RTC and states." : "Save data will be kept.", GRAY, WIDTH - 15);
+        text_at(17, 69, delete_saves ? "Removes saves and states. Keeps backups." : "Save data will be kept.", GRAY, WIDTH - 15);
         break;
     case COPY_TARGET:
         header("Copy control layout", "Choose the console to update.");
@@ -2264,10 +2387,16 @@ static void draw_ui(void) {
         header("Choose source console", sub);
         break;
     case BROWSER_OPTIONS:
-        header("Library options", "Use the wheel and Centre, or tap an option.");
+        header("Library options", "Online covers send ROM titles to GitHub.");
+        break;
+    case LOCAL_RESULTS:
+        snprintf(sub,sizeof sub,"%d found  |  %.45s",match_count,itch_query_draft);
+        header("Local ROMs",sub);
         break;
     case MENU:
-        header("Emulator Menu", "Scroll to highlight. Press Centre to select.");
+        snprintf(sub,sizeof sub,"Played %lluh %02llum %02llus  |  %s",played_ns/3600000000000ull,
+                 played_ns/60000000000ull%60,played_ns/1000000000ull%60,system_short[active_system]);
+        header("Emulator Menu",sub);
         break;
     case STATES: {
         time_t when;
@@ -2278,7 +2407,8 @@ static void draw_ui(void) {
             if (!tm || !strftime(label, sizeof label, "%Y-%m-%d  %H:%M:%S", tm))
                 snprintf(label, sizeof label, "Saved");
         } else snprintf(label, sizeof label, "Empty slot");
-        text_at(17, 64, label, WHITE, WIDTH - 15);
+        text_at(17,64,label,WHITE,259);
+        preview(slot,false);
         break;
     }
     case SETTINGS:
@@ -2311,7 +2441,7 @@ static void draw_ui(void) {
         snprintf(label, sizeof label, confirm_action == SAVE ? "Overwrite slot %02d?" : "Load slot %02d?",
                  slot + 1);
         header(label, confirm_action == SAVE ? "This replaces the saved state in that slot."
-                                             : "Unsaved progress in this session will be lost.");
+                                             : "Undo load is available until you switch or exit.");
         break;
     }
     MenuItem items[MENU_ITEM_LIMIT];
@@ -2323,6 +2453,23 @@ static void draw_ui(void) {
         uint32_t fill = focused ? RGB(0x245448) : RGB(0x16282b);
         rect(m->x, m->y, m->w, m->h, fill);
         if (focused) rect(m->x, m->y, 4, m->h, ACCENT);
+        if (screen == ITCH_SEARCH && i < t9_count(&search_keys)) {
+            T9Key key = t9_key(&search_keys,i);
+            bool large = key.action == T9_INSERT || key.action == T9_CASE;
+            int width = text_width(m->label,large ? advance_24 : advance);
+            if (width > m->w-8) { large = false; width = text_width(m->label,advance); }
+            int x = m->x + (m->w-width)/2;
+            if (large) {
+                for (const char *c=m->label; *c; ++c) {
+                    int glyph = glyph_index((unsigned char)*c);
+                    draw_mask(x,m->y+(m->h-28)/2,26,28,&glyphs_24[glyph],WHITE,m->x,m->x+m->w);
+                    x += advance_24[glyph];
+                }
+            } else text_at(x,m->y+(m->h-17)/2,m->label,WHITE,m->x+m->w-3);
+            if (search_keys.pending == i && search_keys.until)
+                rect(m->x+6,m->y+m->h-4,m->w-12,2,ACCENT);
+            continue;
+        }
         int text_end = m->x + m->w - 6;
         if (screen == GET_GAMES && i >= 2 && i < 2 + ROWS &&
             itch_installed(&itch_games[itch_offset + i - 2])) {
@@ -2374,7 +2521,9 @@ static void go_back(void) {
         itch_stop(&itch_job);
         set_screen(BROWSER);
         break;
+    case LOCAL_RESULTS: set_screen(ITCH_SEARCH); break;
     case ITCH_FILTERS: case ITCH_SEARCH:
+        if (local_search) {local_search=false;set_screen(BROWSER_OPTIONS);break;}
         set_screen(GET_GAMES);
         if (itch_search_interrupted) {
             itch_search_interrupted = false;
@@ -2449,7 +2598,7 @@ static void activate_menu(int index) {
     menu_focus = index;
     switch (screen) {
     case APP_MENU:
-        if (index == 0) { resume_latest = !resume_latest; store_config(); }
+        if (index == 0) { resume_latest = (resume_latest+1)%3; store_config(); }
         else if (index == 1) { scaling = (scaling + 1) % SCALE_COUNT; store_config(); }
         else if (index == 2) {
             video_filter = video_filter == SHARP_BILINEAR ? NEAREST : SHARP_BILINEAR;
@@ -2459,7 +2608,7 @@ static void activate_menu(int index) {
             if (write_quit_option(!quit_off)) { quit_off = !quit_off; store_config(); }
             else status("Could not set force-close shortcut");
         } else if (index == 5) set_screen(GAME);
-        else if (index == 6) quitting = 1;
+        else if (index == 6) exit_from_menu();
         else go_back();
         break;
     case GET_GAMES:
@@ -2468,6 +2617,7 @@ static void activate_menu(int index) {
             itch_search_interrupted = true;
         }
         if (index == 0) {
+            local_search=false;
             strcpy(itch_query_draft, itch_query);
             set_screen(ITCH_SEARCH);
         } else if (index == 1) {
@@ -2503,17 +2653,16 @@ static void activate_menu(int index) {
         else go_back();
         break;
     case ITCH_SEARCH: {
-        size_t length = strlen(itch_query_draft);
-        if (index <= ITCH_KEY_COUNT && length + 1 < sizeof itch_query_draft) {
-            itch_query_draft[length] = index < ITCH_KEY_COUNT ? itch_keys[index] : ' ';
-            itch_query_draft[length + 1] = 0;
-        } else if (index == ITCH_KEY_COUNT + 1 && length) itch_query_draft[length - 1] = 0;
-        else if (index == ITCH_KEY_COUNT + 2) itch_query_draft[0] = 0;
-        else if (index == ITCH_KEY_COUNT + 3) {
+        enum T9Action action = t9_press(&search_keys,itch_query_draft,sizeof itch_query_draft,index,clock_ns());
+        if (action == T9_ENTER) {
+            size_t length = strlen(itch_query_draft);
             while (length && itch_query_draft[length - 1] == ' ') itch_query_draft[--length] = 0;
-            strcpy(itch_query, itch_query_draft + strspn(itch_query_draft, " "));
+            if (local_search) {search_roms(); break;}
+            strcpy(itch_query,itch_query_draft + strspn(itch_query_draft," "));
             restart_itch_catalog();
-        } else if (index == ITCH_KEY_COUNT + 4) go_back();
+        } else if (action == T9_BACK) go_back();
+        else if (action == T9_CASE || action == T9_ABC || action == T9_123 || action == T9_SYM)
+            menu_focus = 0;
         break;
     }
     case ITCH_GAME:
@@ -2561,8 +2710,26 @@ static void activate_menu(int index) {
         } else if (index == SORT_COUNT) {
             library.list = !library.list;
             store_library();
+        } else if(index==SORT_COUNT+2) {
+            local_search=true; itch_query_draft[0]=0; set_screen(ITCH_SEARCH); break;
+        } else if(index==SORT_COUNT+3) {
+            char p[PATH_CAP]; unsigned char value=!auto_art;
+            if(join_path(p,data_dir,"online-covers.cfg") && file_write(p,&value,1)){
+                auto_art=value; art_last[0]=0;
+                if(!value) itch_stop(&art_job);
+            } else status("Cannot save preference");
+            break;
         } else { cover_cache_clear(); scan_roms(); }
         set_screen(BROWSER);
+        break;
+    case LOCAL_RESULTS:
+        if(index<ROWS) {
+            int i=matches[local_offset+index];
+            shelf=&shelves[roms[i].system]; shelf->selected=i;
+            local_search=false; set_screen(BROWSER); launch_selected();
+        } else if(index==ROWS) local_offset-=ROWS;
+        else if(index==ROWS+1) local_offset+=ROWS;
+        else go_back();
         break;
     case MENU:
         switch (index) {
@@ -2582,13 +2749,20 @@ static void activate_menu(int index) {
             if (!audio_bridge && !local_volume) menu_focus = 3;
             break;
         case 7: cover_cache_clear(); scan_roms(); set_screen(BROWSER); break;
-        case 8: quitting = 1; break;
+        case 8: exit_from_menu(); break;
+        case 9: profile_toggle(); break;
         }
         break;
     case STATES:
         if (index < 2) slot_step(index == 0 ? -1 : 1);
         else if (index == 2) ask_state(SAVE);
         else if (index == 3) ask_state(LOAD);
+        else if (index == 5 || index == 6) {
+            if (index==5 ? undo_load() : auto_load()) {
+                set_screen(GAME);
+                status(index==5 ? "Load undone" : "Auto save loaded");
+            } else status("Unable to restore");
+        }
         else go_back();
         break;
     case SETTINGS:
@@ -2892,7 +3066,7 @@ static void read_touch(char action, int x, int y) {
     switch (screen) {
     case GAME: case BROWSER: break; /* Handled above to distinguish taps from swipes. */
     case MENU: case STATES: case SETTINGS: case CONFIRM: case AUDIO: case PHYSICAL: case TOUCH:
-    case ASSIGN: case BROWSER_OPTIONS: case APP_MENU: case COPY_TARGET: case COPY_SOURCE:
+    case ASSIGN: case LOCAL_RESULTS: case BROWSER_OPTIONS: case APP_MENU: case COPY_TARGET: case COPY_SOURCE:
     case GET_GAMES: case ITCH_FILTERS: case ITCH_SEARCH: case ITCH_GAME: case ITCH_QR: case ROM_ACTIONS: case DELETE_ROM: case CONFIRM_DELETE:
         tap_menu(x, y);
         break;
@@ -3144,6 +3318,10 @@ static void video_frame(const void *data, unsigned w, unsigned h, size_t pitch) 
     }
     if (!have_frame) fprintf(stderr, "First cartridge video frame received\n");
     have_frame = true;
+    if (pending_preview>=0) {
+        preview(pending_preview,true);
+        pending_preview=-1;
+    }
     dirty = 1;
 }
 static size_t audio_batch(const int16_t *data, size_t frames) {
@@ -3217,6 +3395,9 @@ static bool smoke_pad(void) {
     pad_pressed = 0;
     return true;
 }
+#ifdef POCKET_BOY_UPGRADE_TEST
+#include "upgrade.inc"
+#endif
 static int smoke_test(const char *path) {
     if (!load_rom(path)) return 1;
     smoke_audio_frames = 0;
@@ -3535,9 +3716,9 @@ static int smoke_test(const char *path) {
     itch_options = saved_filters;
     activate_menu(0);
     if (screen != ITCH_SEARCH) { close_rom(); return 67; }
-    activate_menu(10); /* q */
-    activate_menu(ITCH_KEY_COUNT + 3);
-    if (screen != GET_GAMES || strcmp(itch_query, "q")) { close_rom(); return 68; }
+    activate_menu(8); /* p */
+    activate_menu(11); /* Search */
+    if (screen != GET_GAMES || strcmp(itch_query, "p")) { close_rom(); return 68; }
     itch_query[0] = 0;
     char entry[] = "P 1\n42\tTest Game\tCreator\tFree\thttps://creator.itch.io/test\n";
     char test_rom[PATH_CAP];
@@ -3552,9 +3733,6 @@ static int smoke_test(const char *path) {
     scan_roms();
     go_back();
     set_screen(APP_MENU);
-    activate_menu(6);
-    if (!quitting) { close_rom(); return 58; }
-    quitting = 0;
     activate_menu(5);
     if (screen != GAME || core != previous_core || slot != 3) { close_rom(); return 59; }
     set_screen(GAME);
@@ -3591,7 +3769,13 @@ static int smoke_test(const char *path) {
     if (smoke_audio_frames) { close_rom(); return 32; }
     for (int frame = 0; frame < 8; ++frame) core->run();
     if (!smoke_audio_frames) { close_rom(); return 33; }
-    close_rom();
+    played_frame=true;
+    set_screen(APP_MENU);
+    activate_menu(6);
+    if (!quitting || running) return 58;
+    quitting=0;
+    if (!load_rom(path) || !auto_exists() || !auto_load() || !undo_load()) return 71;
+    finish_rom(false);
     puts("PASS: ROM, save slots, controls and gamepad, overlay toggle, library toolbar, pause and resume, speed selection, video budget, audio mute and resume");
     return 0;
 }
@@ -3639,7 +3823,7 @@ static void log_launch(void) {
     sigaction(SIGSEGV, &action, NULL);
     sigaction(SIGABRT, &action, NULL);
     sigaction(SIGFPE, &action, NULL);
-    fprintf(stderr, "\nq2-boy 0.4.4, engine=%s\n",
+    fprintf(stderr, "\nq2-boy 0.5.0, engine=%s\n",
             use_dynarec ? "dynamic recompiler (opt-in)" : "interpreter");
     FILE *memory = fopen("/proc/meminfo", "r");
     if (memory) {
@@ -3653,15 +3837,10 @@ int main(int argc, char **argv) {
     use_dynarec = smoke && !strcmp(argv[1], "--smoke-dynarec");
     if (smoke) data_dir = argv[3];
     else {
-        /* Move existing data only when the new data directory does not exist. */
+        /* Do not rename a legacy directory containing user saves. */
         struct stat legacy, current;
-        const char *legacy_dir = "/mnt/mmc/GBA";
-        if (stat(data_dir, &current) && errno == ENOENT &&
-            !stat(legacy_dir, &legacy) && S_ISDIR(legacy.st_mode) &&
-            rename(legacy_dir, data_dir)) {
-            fprintf(stderr, "Could not move existing cartridge data: %s\n", strerror(errno));
-            return 1;
-        }
+        if (stat(data_dir,&current) && errno==ENOENT &&
+            !stat("/mnt/mmc/GBA",&legacy) && S_ISDIR(legacy.st_mode)) data_dir="/mnt/mmc/GBA";
     }
     if (!prepare_dirs()) return 1;
     locate_app(argv[0]);
@@ -3695,7 +3874,11 @@ int main(int argc, char **argv) {
     load_config();
     initialize_palette();
     if (smoke) {
+#ifdef POCKET_BOY_UPGRADE_TEST
+        int result = upgrade_test(argv[2]);
+#else
         int result = smoke_test(argv[2]);
+#endif
         for (int i = 4; !result && i < argc; ++i) result = smoke_test(argv[i]);
         release_core();
         close_shared_cores();
@@ -3712,6 +3895,8 @@ int main(int argc, char **argv) {
         status("Limited input: holding Up may exit");
     load_library();
     load_favorites();
+    char online[PATH_CAP]; unsigned char enabled;
+    auto_art=join_path(online,data_dir,"online-covers.cfg") && exact_read(online,&enabled,1) && enabled==1;
     library_migrate(&data_paths);
     cover_cache_open(data_dir);
     scan_roms();
@@ -3722,8 +3907,12 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 128 && platform_event(&e); ++i) if (!native_yielded) read_event(e);
         uint64_t now = clock_ns();
         audio_poll(now);
-        uint64_t itch_at = update_itch(now);
+        uint64_t itch_at = sooner(update_itch(now),update_art(now));
         now = clock_ns();
+        if (screen == ITCH_SEARCH && search_keys.until && now >= search_keys.until) {
+            t9_commit(&search_keys);
+            dirty = 1;
+        }
         if (screen == GAME) press_held_edge_button(now);
         if (notice_end && now >= notice_end) { notice_end = 0; dirty = 1; }
         bool advance = emulation_active();
@@ -3754,15 +3943,19 @@ int main(int argc, char **argv) {
             schedule_video(now);
             uint64_t started = performance_log ? clock_ns() : 0;
             core->run();
+            played_frame=true;
+            if (tick_ns && now>=tick_ns && now-tick_ns<2000000000ull) played_ns+=now-tick_ns;
+            tick_ns=now;
             if (fast || performance_log) ++speed_frames;
             if (performance_log) {
                 unsigned elapsed = (clock_ns() - started) / 1000;
                 if (elapsed > longest_run_us) longest_run_us = elapsed;
             }
             pressed_this_frame = pad_pressed = 0;
-        } else if (!advance) next_frame = 0;
+        } else if (!advance) { next_frame = 0; tick_ns=0; }
         if (running && now >= next_save) {
-            cartridge_saves(true);
+            if (played_frame && advance) cartridge_saves(true);
+            if (advance) record_time();
             next_save = now + 20000000000ull;
         }
         platform_audio_service();
@@ -3779,12 +3972,15 @@ int main(int argc, char **argv) {
         uint64_t deadline = advance ? next_frame : UINT64_MAX;
         deadline = sooner(deadline, sooner(sooner(hold_at, browse_at), audio_deadline()));
         if (notice_end) deadline = sooner(deadline, notice_end);
+        if (screen == ITCH_SEARCH && search_keys.until) deadline = sooner(deadline, search_keys.until);
         if (running) deadline = sooner(deadline, next_save);
         if (platform_audio_pending()) deadline = sooner(deadline, now + 3000000ull);
         deadline = sooner(deadline, sooner(itch_at, display_deadline(now)));
         platform_wait(deadline);
     }
     itch_stop(&itch_job);
+    itch_stop(&art_job);
+    free(matches);
     close_rom();
     close_shared_cores();
     platform_close();

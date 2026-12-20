@@ -163,42 +163,13 @@ static void migrate_covers(const LibraryPaths *paths) {
     closedir(dir);
 }
 
-static enum CartridgeSystem save_system(const char *name) {
-    const char *suffix = strrchr(name, '.');
-    if (!suffix || name[0] == '.') return SYSTEM_COUNT;
-    bool slot = strlen(suffix) == 8 && !strncasecmp(suffix, ".state", 6) &&
-                ((suffix[6] == '0' && suffix[7] >= '1' && suffix[7] <= '9') ||
-                 (suffix[6] == '1' && suffix[7] == '0'));
-    if (!slot && strcasecmp(suffix, ".srm") && strcasecmp(suffix, ".rtc")) return SYSTEM_COUNT;
-    char rom_name[256];
-    size_t length = suffix - name;
-    if (length >= sizeof rom_name) return SYSTEM_COUNT;
-    memcpy(rom_name, name, length);
-    rom_name[length] = 0;
-    return rom_system(rom_name);
-}
-
-static void migrate_saves(const LibraryPaths *paths) {
-    DIR *dir = opendir(paths->saves);
-    if (!dir) return;
-    struct dirent64 *entry;
-    while ((entry = readdir64(dir))) {
-        const char *name = entry->d_name;
-        enum CartridgeSystem system = save_system(name);
-        char source[PATH_CAP];
-        if (system == SYSTEM_COUNT || !join_path(source, paths->saves, name) || !regular_file(source)) continue;
-        (void)copy_into_place(source, paths->system_saves[system], name);
-    }
-    closedir(dir);
-}
-
 void library_migrate(const LibraryPaths *paths) {
     int lock = open(paths->roms, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (lock < 0) return;
     if (!flock(lock, LOCK_EX | LOCK_NB)) {
         migrate_roms(paths);
         migrate_covers(paths);
-        migrate_saves(paths);
+        /* Legacy saves are read in place via save_path. */
     }
     close(lock);
 }

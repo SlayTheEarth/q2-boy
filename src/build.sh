@@ -12,7 +12,7 @@ for unit in main cover library_paths itch platform crt-q2; do
     "$CC_Q2" --target=mipsel-linux-gnu --sysroot="$SYSROOT" \
         -isystem "$SYSROOT/usr/include/mipsel-linux-gnu" -I"$GPSP/libretro/libretro-common/include" \
         -march=mips32r2 -mabi=32 -mfp64 -mnan=2008 -mabs=2008 \
-        -D_GNU_SOURCE -std=gnu11 -O2 -Wall -Wextra -c "$src/$unit.c" -o "$tmp/$unit.o"
+        ${TEST_FLAGS:-} -D_GNU_SOURCE -std=gnu11 -O2 -Wall -Wextra -c "$src/$unit.c" -o "$tmp/$unit.o"
 done
 "$LD_Q2" -m elf32ltsmip -e __start --dynamic-linker /lib/ld-linux-mipsn8.so.1 \
     --image-base=0x400000 -z noexecstack --hash-style=sysv --build-id=none -s \
